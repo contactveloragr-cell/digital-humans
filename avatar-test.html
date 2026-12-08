@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="el">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Digital-Humans – Δοκιμή κίνησης</title>
+<!--
+  DIGITAL-HUMANS — Στάδιο 2: Απόδειξη κίνησης σε πραγματικό χρόνο
+  Τι κάνει αυτό το αρχείο:
+  1. Ανοίγει την μπροστινή κάμερα.
+  2. Το MediaPipe (δωρεάν εργαλείο της Google) βρίσκει το πρόσωπο σε κάθε καρέ.
+  3. Ένας απλός ψηφιακός χαρακτήρας (μαύρα μαλλιά, πράσινα μάτια, μαύρο T-shirt,
+     μαύρη gaming καρέκλα) αντιγράφει: κεφάλι, μάτια, φρύδια, στόμα, χαμόγελο.
+  Δεν στέλνει την εικόνα σου πουθενά: όλα γίνονται μέσα στον υπολογιστή/κινητό.
+-->
+<style>
+  :root { --bg:#14161a; --panel:#1f232a; --text:#eef1f5; --muted:#9aa3ad; --accent:#3ddc84; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui, sans-serif; }
+  header { padding:12px 16px; display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; }
+  h1 { font-size:18px; margin:0; }
+  button { background:var(--accent); color:#06210f; border:0; border-radius:10px; padding:10px 18px; font-size:16px; font-weight:700; cursor:pointer; }
+  button.secondary { background:var(--panel); color:var(--text); }
+  button:disabled { opacity:.5; cursor:default; }
+  #status { color:var(--muted); font-size:14px; padding:0 16px 8px; }
+  main { display:flex; flex-wrap:wrap; gap:16px; padding:0 16px 16px; align-items:flex-start; justify-content:center; }
+  #stage { width:min(100%, 560px); aspect-ratio:4/5; background:#000; border-radius:14px; display:block; }
+  aside { width:min(100%, 260px); display:flex; flex-direction:column; gap:12px; }
+  #cam { width:100%; border-radius:12px; transform:scaleX(-1); background:#000; aspect-ratio:4/3; object-fit:cover; }
+  .meters { background:var(--panel); border-radius:12px; padding:10px 12px; font-size:13px; }
+  .row { display:flex; align-items:center; gap:8px; margin:5px 0; }
+  .row span { width:92px; color:var(--muted); }
+  .bar { flex:1; height:8px; background:#333a44; border-radius:4px; overflow:hidden; }
+  .bar i { display:block; height:100%; width:0; background:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>🧑 Digital-Humans · Δοκιμή κίνησης</h1>
+  <div>
+    <button id="start">▶ Έναρξη κάμερας</button>
+    <button id="center" class="secondary" disabled>🎯 Κεντράρισμα</button>
+  </div>
+</header>
+<div id="status">Πάτα «Έναρξη κάμερας» και επίτρεψε τη χρήση της κάμερας.</div>
+<main>
+  <canvas id="stage" width="720" height="900"></canvas>
+  <aside>
+    <video id="cam" playsinline muted></video>
+    <div class="meters" id="meters"></div>
+  </aside>
+</main>
+
+<script type="module">
+import { FilesetResolver, FaceLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/vision_bundle.mjs";
+
+const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+
+const video = document.getElementById("cam");
+const canvas = document.getElementById("stage");
+const ctx = canvas.getContext("2d");
+const statusEl = document.getElementById("status");
+const startBtn = document.getElementById("start");
+const centerBtn = document.getElementById("center");
+const W = canvas.width, H = canvas.height;
+
+// ---- Μετρητές στο πλάι (για να βλέπουμε τι "διαβάζει" η κάμερα) ----
+const METERS = [["mouth","Στόμα"],["smile","Χαμόγελο"],["blinkL","Μάτι αρ."],["blinkR","Μάτι δεξ."],["brows","Φρύδια"],["yaw","Γύρισμα"],["pitch","Πάνω/κάτω"],["roll","Κλίση"]];
+const metersEl = document.getElementById("meters");
+const bars = {};
+for (const [k, label] of METERS) {
+  const row = document.createElement("div"); row.className = "row";
+  row.innerHTML = `<span>${label}</span><div class="bar"><i></i></div>`;
+  metersEl.appendChild(row); bars[k] = row.querySelector("i");
+}
+const fpsRow = document.createElement("div"); fpsRow.className = "row"; fpsRow.style.color = "#9aa3ad";
+metersEl.appendChild(fpsRow);
+
+// ---- Η "κατάσταση" του χαρακτήρα (όλες οι τιμές εξομαλύνονται για να μην τρέμει) ----
+const target = { x:0, y:0, yaw:0, pitch:0, roll:0, mouth:0, smile:0, blinkL:0, blinkR:0, brows:0, pucker:0, found:false };
+const cur = { ...target };
+let baseline = null, calib = [];
+
+let landmarker = null, lastVideoTime = -1, frames = 0, fpsT = performance.now();
+
+startBtn.onclick = async () => {
+  startBtn.disabled = true;
+  try {
+    statusEl.textContent = "Ανοίγω την κάμερα…";
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: 640, height: 480 }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+  } catch (e) {
+    statusEl.textContent = "❌ Δεν άνοιξε η κάμερα. Έλεγξε ότι έδωσες άδεια στο Chrome. (" + e.name + ")";
+    startBtn.disabled = false; return;
+  }
+  try {
+    statusEl.textContent = "Φορτώνω το εργαλείο ανίχνευσης προσώπου (MediaPipe)… χρειάζεται internet.";
+    const files = await FilesetResolver.forVisionTasks(WASM);
+    const opts = { runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true };
+    try {
+      landmarker = await FaceLandmarker.createFromOptions(files, { ...opts, baseOptions: { modelAssetPath: MODEL, delegate: "GPU" } });
+    } catch {
+      landmarker = await FaceLandmarker.createFromOptions(files, { ...opts, baseOptions: { modelAssetPath: MODEL, delegate: "CPU" } });
+    }
+  } catch (e) {
+    statusEl.textContent = "❌ Δεν φόρτωσε το MediaPipe. Έλεγξε τη σύνδεση στο internet. (" + (e.message || e) + ")";
+    startBtn.disabled = false; return;
+  }
+  statusEl.textContent = "✅ Λειτουργεί! Κοίτα ίσια στην κάμερα για 1 δευτερόλεπτο (κεντράρισμα)…";
+  centerBtn.disabled = false;
+  baseline = null; calib = [];
+};
+centerBtn.onclick = () => { baseline = null; calib = []; statusEl.textContent = "Κεντράρισμα… κοίτα ίσια στην κάμερα."; };
+
+// ---- Υπολογισμοί από τα σημεία του προσώπου ----
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+function readFace(res) {
+  const lm = res.faceLandmarks && res.faceLandmarks[0];
+  if (!lm) { target.found = false; return; }
+  target.found = true;
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+  // Καθρέφτης: ό,τι κάνεις, το κάνει κι ο χαρακτήρας όπως σε καθρέφτη
+  const P = i => ({ x: (1 - lm[i].x) * vw, y: lm[i].y * vh });
+  const eA = P(33), eB = P(263), nose = P(1), chinP = P(152), top = P(10), cheekA = P(234), cheekB = P(454), mouthC = P(13);
+  const [eL, eR] = eA.x < eB.x ? [eA, eB] : [eB, eA];
+  const roll = Math.atan2(eR.y - eL.y, eR.x - eL.x);
+  const faceW = Math.hypot(cheekB.x - cheekA.x, cheekB.y - cheekA.y);
+  const faceH = Math.hypot(chinP.x - top.x, chinP.y - top.y);
+  const midX = (cheekA.x + cheekB.x) / 2;
+  const yawRaw = (nose.x - midX) / faceW;                       // περίπου -0.5 .. 0.5
+  const eyeMidY = (eL.y + eR.y) / 2;
+  const pitchRaw = (nose.y - (eyeMidY + mouthC.y) / 2) / faceH;  // σχετική θέση μύτης
+  const cx = (top.x + chinP.x) / 2 / vw - 0.5, cy = (top.y + chinP.y) / 2 / vh - 0.5;
+
+  if (!baseline) {
+    calib.push({ yaw: yawRaw, pitch: pitchRaw, roll });
+    if (calib.length >= 30) {
+      baseline = { yaw: avg(calib, "yaw"), pitch: avg(calib, "pitch"), roll: avg(calib, "roll") };
+      statusEl.textContent = "✅ Έτοιμο! Γύρνα το κεφάλι, μίλα, χαμογέλα, ανοιγόκλεισε τα μάτια.";
+    }
+  }
+  const b = baseline || { yaw: yawRaw, pitch: pitchRaw, roll };
+  target.yaw = clamp((yawRaw - b.yaw) * 2.6, -1, 1);
+  target.pitch = clamp((pitchRaw - b.pitch) * 6, -1, 1);
+  target.roll = clamp(roll - b.roll, -0.6, 0.6);
+  target.x = clamp(cx, -0.4, 0.4); target.y = clamp(cy, -0.4, 0.4);
+
+  const bs = {};
+  if (res.faceBlendshapes && res.faceBlendshapes[0]) for (const c of res.faceBlendshapes[0].categories) bs[c.categoryName] = c.score;
+  const g = k => bs[k] || 0;
+  target.mouth = clamp(g("jawOpen") * 1.4, 0, 1);
+  target.smile = clamp((g("mouthSmileLeft") + g("mouthSmileRight")) / 2 * 1.3, 0, 1);
+  // Στον καθρέφτη το δικό σου αριστερό μάτι εμφανίζεται δεξιά
+  target.blinkR = clamp((g("eyeBlinkLeft") - 0.15) / 0.5, 0, 1);
+  target.blinkL = clamp((g("eyeBlinkRight") - 0.15) / 0.5, 0, 1);
+  target.brows = clamp(g("browInnerUp") * 0.7 + (g("browOuterUpLeft") + g("browOuterUpRight")) * 0.3, 0, 1);
+  target.pucker = clamp(g("mouthPucker"), 0, 1);
+}
+const avg = (arr, k) => arr.reduce((s, o) => s + o[k], 0) / arr.length;
+
+function smooth() {
+  const fast = 0.55, slow = 0.3;
+  for (const k of ["mouth","blinkL","blinkR"]) cur[k] += (target[k] - cur[k]) * fast;
+  for (const k of ["x","y","yaw","pitch","roll","smile","brows","pucker"]) cur[k] += (target[k] - cur[k]) * slow;
+  cur.found = target.found;
+}
+
+// ---- Ζωγραφική του χαρακτήρα ----
+function roundRect(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function drawRoom() {
+  let g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#d9d2c5"); g.addColorStop(0.7, "#c7bfb0"); g.addColorStop(1, "#a89f8f");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // παράθυρο με φυσικό φως
+  ctx.fillStyle = "#eef3f6"; roundRect(470, 90, 190, 240, 8); ctx.fill();
+  ctx.strokeStyle = "#b5ab99"; ctx.lineWidth = 10; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(565, 90); ctx.lineTo(565, 330); ctx.moveTo(470, 210); ctx.lineTo(660, 210); ctx.lineWidth = 6; ctx.stroke();
+  // ράφι
+  ctx.fillStyle = "#8a6f52"; ctx.fillRect(40, 250, 170, 12);
+  ["#3b6e8f","#b04a3a","#e0c060","#4f7a4a"].forEach((c, i) => { ctx.fillStyle = c; ctx.fillRect(55 + i * 30, 190 + (i % 2) * 10, 22, 60 - (i % 2) * 10); });
+}
+function drawChair(ox) {
+  ctx.save(); ctx.translate(ox, 0);
+  ctx.fillStyle = "#111214"; roundRect(W / 2 - 200, 330, 400, 640, 90); ctx.fill();
+  ctx.fillStyle = "#1c1e22"; roundRect(W / 2 - 150, 380, 300, 560, 60); ctx.fill();
+  ctx.fillStyle = "#08090a"; roundRect(W / 2 - 90, 345, 180, 50, 20); ctx.fill(); // μαξιλαράκι κεφαλής
+  ctx.restore();
+}
+function drawBody(ox) {
+  ctx.save(); ctx.translate(ox, 0);
+  ctx.fillStyle = "#b58460"; roundRect(W / 2 - 48, 560, 96, 120, 30); ctx.fill(); // λαιμός
+  ctx.fillStyle = "#0e0f11";                                                       // μαύρο T-shirt
+  ctx.beginPath();
+  ctx.moveTo(W / 2 - 260, H); ctx.bezierCurveTo(W / 2 - 270, 720, W / 2 - 200, 660, W / 2 - 70, 650);
+  ctx.quadraticCurveTo(W / 2, 690, W / 2 + 70, 650);
+  ctx.bezierCurveTo(W / 2 + 200, 660, W / 2 + 270, 720, W / 2 + 260, H); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "#26282d"; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(W / 2 - 70, 650); ctx.quadraticCurveTo(W / 2, 700, W / 2 + 70, 650); ctx.stroke();
+  ctx.restore();
+}
+function drawHead() {
+  const hx = W / 2 + cur.x * 260, hy = 420 + cur.y * 160;
+  const yaw = cur.yaw, pitch = cur.pitch;
+  const rx = 125 * (1 - 0.12 * Math.abs(yaw)), ry = 158;
+  const fx = yaw * 62, fy = pitch * 40;                         // μετακίνηση χαρακτηριστικών (ψευδο-3D)
+  ctx.save(); ctx.translate(hx, hy); ctx.rotate(cur.roll);
+
+  // αυτιά
+  ctx.fillStyle = "#b8865f";
+  for (const s of [-1, 1]) {
+    const hide = s * yaw > 0 ? 1 - Math.min(1, s * yaw * 1.6) : 1;
+    ctx.globalAlpha = hide; ctx.beginPath(); ctx.ellipse(s * (rx - 6) - fx * 0.4, 10 + fy * 0.3, 20, 34, 0, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // πρόσωπο
+  let g = ctx.createRadialGradient(fx * 0.6 - 30, -40 + fy, 20, 0, 0, 190);
+  g.addColorStop(0, "#d9a985"); g.addColorStop(1, "#b07c58");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2); ctx.fill();
+  // σαγόνι (κατεβαίνει λίγο όταν ανοίγει το στόμα)
+  ctx.beginPath(); ctx.ellipse(fx * 0.3, 95 + cur.mouth * 12, rx * 0.72, 70, 0, 0, Math.PI); ctx.fill();
+
+  // μαλλιά (μαύρα, λίγο ανακατεμένα)
+  ctx.fillStyle = "#0b0b0c";
+  ctx.beginPath(); ctx.ellipse(fx * 0.25, -70, rx + 8, 100, 0, Math.PI * 1.02, Math.PI * 1.98); ctx.fill();
+  for (let i = -4; i <= 4; i++) {
+    ctx.beginPath(); ctx.arc(i * 28 + fx * 0.3, -118 - Math.cos(i * 0.4) * 30 + (i % 2) * 8, 34, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.beginPath(); ctx.ellipse(-rx + 14 + fx * 0.2, -55, 22, 55, 0.15, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(rx - 14 + fx * 0.2, -55, 22, 55, -0.15, 0, Math.PI * 2); ctx.fill();
+
+  // μάτια (πράσινα)
+  for (const [s, blink] of [[-1, cur.blinkL], [1, cur.blinkR]]) {
+    const ex = s * 46 + fx, ey = -12 + fy;
+    const open = 1 - blink;
+    const ew = 24 * (1 - (s * yaw < 0 ? Math.abs(yaw) * 0.35 : 0));
+    if (open < 0.12) {
+      ctx.strokeStyle = "#3a2418"; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(ex - ew, ey); ctx.quadraticCurveTo(ex, ey + 6, ex + ew, ey); ctx.stroke();
+    } else {
+      ctx.save();
+      ctx.beginPath(); ctx.ellipse(ex, ey, ew, 13 * open, 0, 0, Math.PI * 2); ctx.fillStyle = "#f4efe9"; ctx.fill(); ctx.clip();
+      const ix = ex + yaw * 8, iy = ey + pitch * 4;
+      ctx.fillStyle = "#3f8a4f"; ctx.beginPath(); ctx.arc(ix, iy, 10, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#6fbf6a"; ctx.beginPath(); ctx.arc(ix, iy, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#0a0a0a"; ctx.beginPath(); ctx.arc(ix, iy, 4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(ix - 3, iy - 3, 2, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+      ctx.strokeStyle = "#3a2418"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.ellipse(ex, ey, ew, 13 * open, 0, Math.PI, Math.PI * 2); ctx.stroke();
+    }
+    // φρύδια
+    const by = ey - 30 - cur.brows * 16;
+    ctx.strokeStyle = "#111"; ctx.lineWidth = 9; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(ex - s * 22, by + 4 - cur.brows * 4); ctx.quadraticCurveTo(ex, by - 6, ex + s * 26, by + 6); ctx.stroke();
+  }
+
+  // μύτη
+  ctx.strokeStyle = "#8d5e3f"; ctx.lineWidth = 4; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(fx * 1.15 - 2, 5 + fy); ctx.quadraticCurveTo(fx * 1.3 + 14, 45 + fy, fx * 1.15 - 6, 52 + fy); ctx.stroke();
+
+  // στόμα
+  const mx = fx * 0.95, my = 88 + fy * 0.8;
+  const mw = (34 + cur.smile * 14) * (1 - cur.pucker * 0.4);
+  const open = cur.mouth * 40;
+  const lift = cur.smile * 10;
+  ctx.fillStyle = "#4a1d1d";
+  ctx.beginPath();
+  ctx.moveTo(mx - mw, my - lift);
+  ctx.quadraticCurveTo(mx, my - 4 - open * 0.15, mx + mw, my - lift);
+  ctx.quadraticCurveTo(mx, my + 6 + open, mx - mw, my - lift);
+  ctx.fill();
+  if (open > 10) { ctx.fillStyle = "#f2efe8"; ctx.fillRect(mx - mw * 0.55, my - 3 - open * 0.12, mw * 1.1, 6); }
+  ctx.strokeStyle = "#9c5550"; ctx.lineWidth = 4; ctx.stroke();
+
+  ctx.restore();
+}
+function render() {
+  drawRoom();
+  const ox = cur.x * 90;
+  drawChair(ox * 0.3);
+  drawBody(ox);
+  drawHead();
+  if (!cur.found && landmarker) {
+    ctx.fillStyle = "rgba(0,0,0,.55)"; ctx.fillRect(0, H - 60, W, 60);
+    ctx.fillStyle = "#fff"; ctx.font = "24px system-ui"; ctx.textAlign = "center";
+    ctx.fillText("Δεν βλέπω πρόσωπο – κοίτα την κάμερα", W / 2, H - 22);
+  }
+}
+
+function updateMeters() {
+  const show = { mouth: cur.mouth, smile: cur.smile, blinkL: cur.blinkL, blinkR: cur.blinkR, brows: cur.brows,
+    yaw: (cur.yaw + 1) / 2, pitch: (cur.pitch + 1) / 2, roll: (cur.roll / 0.6 + 1) / 2 };
+  for (const k in bars) bars[k].style.width = Math.round(clamp(show[k], 0, 1) * 100) + "%";
+}
+
+function loop() {
+  if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    readFace(landmarker.detectForVideo(video, performance.now()));
+    frames++;
+  }
+  smooth(); render(); updateMeters();
+  const now = performance.now();
+  if (now - fpsT > 1000) { fpsRow.textContent = landmarker ? `Ταχύτητα: ${frames} καρέ/δευτ.` : ""; frames = 0; fpsT = now; }
+  requestAnimationFrame(loop);
+}
+render(); loop();
+</script>
+</body>
+</html>
